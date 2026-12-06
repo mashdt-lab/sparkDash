@@ -4,6 +4,7 @@ import { TempsPage } from "./TempsPage";
 import { flush, render } from "../../testing/render";
 import { makeSpark } from "../../testing/fixtures";
 import type { GpuHistoryResponse } from "../../api/client";
+import { i18n } from "../../i18n";
 
 vi.mock("../../api/client", () => ({
   getGpuHistory: vi.fn(() => Promise.resolve({ t: [], u: [], c: [], p: [] })),
@@ -29,6 +30,7 @@ const button = (c: HTMLElement, label: string) => buttons(c).find((b) => b.textC
 
 describe("TempsPage", () => {
   beforeEach(() => {
+    void i18n.changeLanguage("en");
     localStorage.clear();
     vi.clearAllMocks();
     mockedGet.mockReset().mockResolvedValue({ t: [], u: [], c: [], p: [] });
@@ -63,9 +65,33 @@ describe("TempsPage", () => {
     expect([...container.querySelectorAll(".legend span")].map((s) => s.textContent)).toEqual(["Card A", "GPU 1"]);
   });
 
+  it("clips the lines to the plot area so a bucket that starts before the left edge stays off the axis labels", async () => {
+    mockedGet.mockResolvedValue(resp([60, 61, 62], 600_000));
+    const { container } = render(<TempsPage sparks={[makeSpark("a")]} />);
+    await flush();
+    const svg = container.querySelector("svg.tp-plot")!;
+    const clip = svg.querySelector("clipPath");
+    expect(clip?.id).toBeTruthy();
+    const group = svg.querySelector(`g[clip-path="url(#${clip!.id})"]`);
+    expect(group?.querySelector("path[stroke]")).not.toBeNull();
+  });
+
   it("shows the warming-up state when no spark has samples in range", async () => {
     const { container } = render(<TempsPage sparks={[makeSpark("a")]} />);
     await flush();
     expect(container.textContent).toContain("Warming up");
+  });
+
+  it("keeps the selected range while labels update after a locale change", async () => {
+    mockedGet.mockResolvedValue(resp([60, 61]));
+    const { container } = render(<TempsPage sparks={[makeSpark("a")]} />);
+    await flush();
+    act(() => button(container, "Last 7 d").click());
+    await flush();
+    await act(async () => { await i18n.changeLanguage("zh-CN"); });
+    expect(container.textContent).toContain("最近 7 天");
+    expect(container.textContent).not.toContain("over the last 7 days");
+    expect(container.textContent).toContain("最近 7 天 的集群 GPU 温度");
+    expect(mockedGet).toHaveBeenCalledWith(expect.anything(), 7 * DAY_MS);
   });
 });

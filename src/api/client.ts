@@ -4,18 +4,9 @@ import type {
   AlertsConfig,
   AlertsConfigUpdate,
   AlertsResponse,
-  VulnHuntInstallRequest,
-  VulnHuntInstallStarted,
-  VulnHuntInstallStream,
-  VulnHuntJob,
-  VulnHuntReportBundle,
-  VulnHuntRun,
-  VulnHuntScanRequest,
-  VulnHuntSetup,
-  VulnHuntStatus,
-  VulnHuntStreamRead,
   ActivityEvent,
   ActivityEventsPage,
+  GpuClockPersistKind,
   EnergyHistory,
   MonthlyEnergy,
   TokenHistory,
@@ -26,6 +17,8 @@ import type {
   InferenceActivity,
   HermesBatchUpdateResponse,
   GpuClockStatus,
+  FleetGpuClockResult,
+  GpuPowerStatus,
   HermesUpdatesResponse,
   LauncherAction,
   LauncherJob,
@@ -37,6 +30,10 @@ import type {
   LlmDailyResponse,
   MetricsHistoryRange,
   MetricsHistoryResponse,
+  ModelDiscoveryResponse,
+  OccupancyCheck,
+  OccupancyHelper,
+  OccupancyHelperInput,
   Settings,
   ShowcaseListResponse,
   ShowcaseSessionState,
@@ -44,21 +41,54 @@ import type {
   ShowcaseStartResponse,
   SparkConfig,
   SparkTestResponse,
+  RuntimeControlView,
   StartDecodeBenchRequest,
   PrefillBenchJob,
   PrefillBenchListResponse,
   StartPrefillBenchRequest,
   QualityBenchJob,
   QualityBenchListResponse,
+  QualityFidelityCompare,
+  QualityFleetResponse,
   StartQualityBenchRequest,
+  DockerRemoveResult,
+  DockerBuilderPruneResult,
+  DockerStorage,
+  StorageElevation,
+  StorageScanJob,
+  StorageScanRequest,
+  StorageScanSnapshot,
+  AgentJunkResult,
+  StorageStatus,
+  StorageContext,
+  StorageFolders,
+  StorageElevatedDeleteAck,
+  StorageBulkDeleteJob,
+  StorageQuarantineItem,
+  StorageQuarantineResult,
+  StorageAdvice,
 } from "./types";
-import { VulnHuntApiError } from "./types";
 import { authHeaders, reportAuthRequired } from "./authToken";
 
 const BASE = "";
 
+/** A failed API call. `message` is the server's text; `code` is a machine-readable reason when the route gives one. */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string | undefined;
+  /** Set by delete routes when part of the work was done before the failure. */
+  readonly partial: boolean;
+  constructor(message: string, status: number, code?: string, partial = false) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.partial = partial;
+  }
+}
+
 // ─── Generic fetch wrapper ────────────────────────────────
-async function apiFetch<T>(path: string, opts?: RequestInit): Promise<T> {
+export async function apiFetch<T>(path: string, opts?: RequestInit): Promise<T> {
   // Only set Content-Type for requests that actually carry a body. Setting it
   // on GET/DELETE was a no-op but could trigger an unnecessary CORS preflight
   // (OPTIONS) in some proxy setups.
@@ -72,7 +102,12 @@ async function apiFetch<T>(path: string, opts?: RequestInit): Promise<T> {
     // The server wants a token we do not have (or ours is stale): ask for one.
     if (res.status === 401) reportAuthRequired();
     const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(body.error || `HTTP ${res.status}`);
+    throw new ApiError(
+      body.error || `HTTP ${res.status}`,
+      res.status,
+      typeof body.code === "string" ? body.code : undefined,
+      body.partial === true
+    );
   }
   return res.json();
 }
@@ -381,6 +416,32 @@ export function startQualityBench(
 }
 
 /** Full run (with per-item rows) — active or from history. */
+/** WP2: fidelity comparison of run `benchId` (test) against `withId` (reference); WP4: the reference may be on `withSpark`. */
+export function getQualityFidelityCompare(
+  id: string,
+  benchId: string,
+  withId: string,
+  withSpark?: string | null
+): Promise<QualityFidelityCompare> {
+  const params = new URLSearchParams({ with: withId });
+  if (withSpark && withSpark !== id) params.set("withSpark", withSpark);
+  return apiFetch(`/api/sparks/${id}/llm/quality-bench/${benchId}/fidelity-compare?${params}`);
+}
+
+/** WP4: every unit's saved quality runs (summaries) and the pinned references. */
+export function listQualityBenchFleet(): Promise<QualityFleetResponse> {
+  return apiFetch("/api/quality-bench/runs");
+}
+
+/** WP4: pin a saved run as the reference for its model family. */
+export function setQualityReference(sparkId: string, benchId: string): Promise<{ ok: boolean; key?: string }> {
+  return apiFetch("/api/quality-bench/reference", { method: "PUT", body: JSON.stringify({ sparkId, benchId }) });
+}
+
+export function clearQualityReference(key: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/quality-bench/reference/${encodeURIComponent(key)}`, { method: "DELETE" });
+}
+
 export function getQualityBench(
   id: string,
   benchId: string
@@ -388,12 +449,16 @@ export function getQualityBench(
   return apiFetch(`/api/sparks/${id}/llm/quality-bench/${benchId}`);
 }
 
+/** `historyPort` scopes the saved-run list on its own: a port, or "all" for every endpoint on the unit. */
 export function listQualityBench(
   id: string,
-  port?: number
+  port?: number,
+  historyPort?: number | "all"
 ): Promise<QualityBenchListResponse> {
-  const q =
-    port != null && Number.isInteger(port) ? `?port=${encodeURIComponent(port)}` : "";
+  const params = new URLSearchParams();
+  if (port != null && Number.isInteger(port)) params.set("port", String(port));
+  if (historyPort != null) params.set("historyPort", String(historyPort));
+  const q = params.size ? `?${params}` : "";
   return apiFetch(`/api/sparks/${id}/llm/quality-bench${q}`);
 }
 
@@ -406,6 +471,19 @@ export function cancelQualityBench(
   });
 }
 
+/** Pause a run in flight: in-flight replies finish, nothing new is sent until resumed. 409 once finished. */
+export function pauseQualityBench(id: string, benchId: string): Promise<QualityBenchJob> {
+  return apiFetch(`/api/sparks/${id}/llm/quality-bench/${benchId}/pause`, { method: "POST" });
+}
+
+/**
+ * Resume a paused run from the next item, or relaunch a finished run (interrupted, stopped or
+ * cancelled) from its saved rows under the same id. 409 when there is nothing to continue.
+ */
+export function resumeQualityBench(id: string, benchId: string): Promise<QualityBenchJob> {
+  return apiFetch(`/api/sparks/${id}/llm/quality-bench/${benchId}/resume`, { method: "POST" });
+}
+
 export function clearQualityBenchHistory(
   id: string,
   port?: number
@@ -413,6 +491,16 @@ export function clearQualityBenchHistory(
   const q =
     port != null && Number.isInteger(port) ? `?port=${encodeURIComponent(port)}` : "";
   return apiFetch(`/api/sparks/${id}/llm/quality-bench${q}`, { method: "DELETE" });
+}
+
+/** Remove one saved run. A run still in flight must be cancelled first (409). */
+export function deleteQualityBenchRun(
+  id: string,
+  benchId: string
+): Promise<{ success: boolean }> {
+  return apiFetch(`/api/sparks/${id}/llm/quality-bench/history/${benchId}`, {
+    method: "DELETE",
+  });
 }
 
 // ─── LLM Prompt Showcase ──────────────────────────────
@@ -574,6 +662,69 @@ export interface BatchPowerResult {
   }[];
 }
 
+/** Mac node runtime control. Never treats a non-ready state as success. */
+async function runtimeControlFetch(path: string, opts?: RequestInit): Promise<RuntimeControlView> {
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}${path}`, {
+      ...opts,
+      headers: {
+        ...(opts?.body ? { "Content-Type": "application/json" } : {}),
+        ...authHeaders(),
+        ...(opts?.headers as Record<string, string> | undefined),
+      },
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : "runtime control request failed";
+    return { state: "unavailable", reason, serving: null, targets: [], error: reason, transportError: true };
+  }
+  let body: Partial<RuntimeControlView>;
+  try {
+    body = await res.json();
+    if (!body || typeof body !== "object") throw new Error("invalid runtime control response");
+  } catch {
+    const reason = "Runtime control response was unreadable; checking operation status";
+    return { state: "unavailable", reason, serving: null, targets: [], error: reason, transportError: true };
+  }
+  if (body.state === "ready" || body.state === "unavailable" || body.state === "denied") {
+    return {
+      state: body.state,
+      reason: body.reason ?? body.error ?? null,
+      serving: body.serving ?? null,
+      targets: Array.isArray(body.targets) ? body.targets : [],
+      error: body.error ?? null,
+      output: body.output ?? null,
+      ok: body.ok,
+      authorized: body.authorized,
+      busy: body.busy,
+      operation: body.operation,
+    };
+  }
+  const reason = body.error || body.reason || `HTTP ${res.status}`;
+  if (res.status === 403) {
+    return { state: "denied", reason, serving: body.serving ?? null, targets: body.targets ?? [], error: reason };
+  }
+  return { state: "unavailable", reason, serving: null, targets: [], error: reason, ...(res.ok ? { transportError: true } : {}) };
+}
+
+export function fetchRuntimeControl(id: string): Promise<RuntimeControlView> {
+  return runtimeControlFetch(`/api/sparks/${encodeURIComponent(id)}/runtime-control`);
+}
+
+export function startMacRuntime(id: string, runtime: string, model?: string): Promise<RuntimeControlView> {
+  return runtimeControlFetch(`/api/sparks/${encodeURIComponent(id)}/runtime-control/start`, {
+    method: "POST",
+    body: JSON.stringify({ runtime, model: model ?? null }),
+  });
+}
+
+export function stopMacRuntime(id: string, runtime: string): Promise<RuntimeControlView> {
+  return runtimeControlFetch(`/api/sparks/${encodeURIComponent(id)}/runtime-control/stop`, {
+    method: "POST",
+    body: JSON.stringify({ runtime }),
+  });
+}
+
 /** Gracefully shut down a single Spark (host script: spark-shutdown). */
 export function shutdownSpark(id: string): Promise<PowerResult> {
   return apiFetch(`/api/sparks/${id}/shutdown`, { method: "POST" });
@@ -612,23 +763,167 @@ export function fetchGpuClockCommand(
   return apiFetch(`/api/sparks/${encodeURIComponent(id)}/gpu-clock/command?${params}`);
 }
 
-/** Cap the GPU graphics clock now; `persist` also installs the boot service. */
+/** Cap the GPU graphics clock now; `persist` also installs the boot hook this unit can take. */
 export function setGpuClock(
   id: string,
   body: { maxMHz: number; minMHz?: number; persist: boolean; sudoPassword?: string }
-): Promise<{ success: boolean; capMHz: number; persist: boolean }> {
+): Promise<{ success: boolean; capMHz: number; persist: boolean; persistKind: GpuClockPersistKind }> {
   return apiFetch(`/api/sparks/${encodeURIComponent(id)}/gpu-clock`, {
     method: "PUT",
     body: JSON.stringify(body),
   });
 }
 
-/** Remove the cap and the boot service. */
+/** Remove the cap and its boot hook. */
 export function resetGpuClock(id: string, sudoPassword?: string): Promise<{ success: boolean }> {
   return apiFetch(`/api/sparks/${encodeURIComponent(id)}/gpu-clock`, {
     method: "DELETE",
     ...(sudoPassword ? { body: JSON.stringify({ sudoPassword }) } : {}),
   });
+}
+
+/** POST /api/sparks/gpu-clock-all: cap (or, with reset, clear) the cap on every Spark. */
+export function setFleetGpuClock(maxMHz: number, persist = false): Promise<{ success: boolean; applied: number; results: FleetGpuClockResult[] }> {
+  return apiFetch("/api/sparks/gpu-clock-all", {
+    method: "POST",
+    body: JSON.stringify({ maxMHz, persist }),
+  });
+}
+
+export function resetFleetGpuClock(): Promise<{ success: boolean; applied: number; results: FleetGpuClockResult[] }> {
+  return apiFetch("/api/sparks/gpu-clock-all", {
+    method: "POST",
+    body: JSON.stringify({ reset: true }),
+  });
+}
+
+// ─── GPU power limit (dedicated GPU hosts) ───────────────
+export function fetchGpuPower(id: string): Promise<GpuPowerStatus> {
+  return apiFetch(`/api/sparks/${encodeURIComponent(id)}/gpu-power`);
+}
+
+/** Set the listed cards' power limits now; `persist` writes the boot service, false removes it. */
+export function setGpuPower(
+  id: string,
+  body: { limits: { uuid: string; watts: number }[]; persist: boolean; sudoPassword?: string }
+): Promise<{ success: boolean; limits: { uuid: string; watts: number; index: number | null }[]; persist: boolean }> {
+  return apiFetch(`/api/sparks/${encodeURIComponent(id)}/gpu-power`, {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+}
+
+// ─── Storage Manager (Spark units) ───────────────────────
+const storageUrl = (id: string, rest = "") => `/api/sparks/${encodeURIComponent(id)}/storage${rest}`;
+
+/** Forget the sudo password the dashboard remembers for this Spark's account. */
+export function forgetStorageSudo(id: string): Promise<{ success: boolean; forgotten: boolean }> {
+  return apiFetch(storageUrl(id, "/sudo-password"), { method: "DELETE" });
+}
+
+export function fetchStorageStatus(id: string): Promise<StorageStatus> {
+  return apiFetch(storageUrl(id));
+}
+
+/** The folders directly inside `path` on the Spark (read-only), for choosing a folder by clicking. */
+export function fetchStorageFolders(id: string, path: string): Promise<StorageFolders> {
+  return apiFetch(storageUrl(id, `/folders?path=${encodeURIComponent(path)}`));
+}
+
+/** How the dashboard reaches the Spark and which features that allows (probed once, cached by the server). */
+export function fetchStorageContext(id: string): Promise<StorageContext> {
+  return apiFetch(storageUrl(id, "/context"));
+}
+
+/** Remove agent junk: what coding agents left behind on the unit, with a smart guess per item (read-only). */
+export function fetchAgentJunk(id: string): Promise<AgentJunkResult> {
+  return apiFetch(storageUrl(id, "/agent-junk"));
+}
+
+/** The latest scan job and, when it changed since `since`, the scan result. */
+export function fetchStorageScan(id: string, since?: number): Promise<StorageScanSnapshot> {
+  return apiFetch(storageUrl(id, since ? `/scan?since=${since}` : "/scan"));
+}
+
+export function startStorageScan(id: string, body: StorageScanRequest): Promise<{ job: StorageScanJob }> {
+  return apiFetch(storageUrl(id, "/scan"), { method: "POST", body: JSON.stringify(body) });
+}
+
+/**
+ * Stop the scan on the Spark. Answers at once with the job "stopping"; the outcome follows in `job.stop`, and
+ * the Spark stays busy until it is confirmed. 409 `not-cancellable` for a scan run through sudo.
+ */
+export function cancelStorageScan(id: string): Promise<{ job: StorageScanJob | null }> {
+  return apiFetch(storageUrl(id, "/scan"), { method: "DELETE" });
+}
+
+/** Permanently delete a file or folder on the unit. */
+export function deleteStoragePath(id: string, body: StorageElevation & { path: string }): Promise<{ success: boolean; path: string }> {
+  return apiFetch(storageUrl(id, "/delete"), { method: "POST", body: JSON.stringify(body) });
+}
+
+/**
+ * The delete advisor: what the Spark and the dashboard know about these paths before they are deleted (programs or
+ * containers using them, git work, keys, recent changes, references, same-name-and-size items on other Sparks).
+ * Read-only. `signal` stops waiting (the dialog closed or gave up).
+ */
+export function adviseStorageDelete(id: string, paths: string[], signal?: AbortSignal): Promise<StorageAdvice> {
+  return apiFetch(storageUrl(id, "/advise"), { method: "POST", body: JSON.stringify({ paths }), signal });
+}
+
+/**
+ * Delete several files and folders on the unit, one after another under one busy lock. Every path is checked
+ * first (one that may not be deleted refuses the whole request). Answers at once with the job; follow it with
+ * `fetchStorageDeleteMany`.
+ */
+export function startStorageDeleteMany(id: string, body: StorageElevation & { paths: string[] }): Promise<{ job: StorageBulkDeleteJob }> {
+  return apiFetch(storageUrl(id, "/delete-many"), { method: "POST", body: JSON.stringify(body) });
+}
+
+/** A bulk delete by id (404 once it is no longer the latest), or without an id the latest one on the Spark (or null). */
+export function fetchStorageDeleteMany(id: string, jobId?: string): Promise<{ job: StorageBulkDeleteJob | null }> {
+  return apiFetch(storageUrl(id, jobId ? `/delete-many/${encodeURIComponent(jobId)}` : "/delete-many"));
+}
+
+/** Deletes that were staged on the Spark and never finished ("Needs attention"). */
+export function fetchStorageQuarantine(id: string): Promise<{ items: StorageQuarantineItem[] }> {
+  return apiFetch(storageUrl(id, "/quarantine"));
+}
+
+/**
+ * Put a Needs-attention item back where it was (never replacing anything), delete it for good, or `forget` a
+ * record whose item is no longer staged (refused with `payload-present` when something is staged there).
+ */
+export function resolveStorageQuarantine(id: string, qid: string, action: "restore" | "delete" | "forget", body: StorageElevation = {}): Promise<StorageQuarantineResult> {
+  return apiFetch(storageUrl(id, `/quarantine/${encodeURIComponent(qid)}/${action}`), { method: "POST", body: JSON.stringify(body) });
+}
+
+/** Allow deleting folders as administrator on this Spark: the owner confirms the account is trusted like root. */
+export function acknowledgeElevatedDelete(id: string, user: string | null): Promise<{ success: boolean; ack: StorageElevatedDeleteAck }> {
+  return apiFetch(storageUrl(id, "/elevated-delete-ack"), { method: "POST", body: JSON.stringify({ confirm: true, ...(user ? { user } : {}) }) });
+}
+
+/** Turn that off again. */
+export function revokeElevatedDelete(id: string): Promise<{ success: boolean; revoked: boolean }> {
+  return apiFetch(storageUrl(id, "/elevated-delete-ack"), { method: "DELETE" });
+}
+
+/** `light`: only images and containers, without Docker's slow disk-use totals. */
+export function fetchDockerStorage(id: string, body: StorageElevation & { light?: boolean } = {}): Promise<DockerStorage> {
+  return apiFetch(storageUrl(id, "/docker"), { method: "POST", body: JSON.stringify(body) });
+}
+
+export function removeDockerContainers(id: string, body: StorageElevation & { ids: string[] }): Promise<DockerRemoveResult> {
+  return apiFetch(storageUrl(id, "/docker/remove-containers"), { method: "POST", body: JSON.stringify(body) });
+}
+
+export function removeDockerImages(id: string, body: StorageElevation & { ids: string[] }): Promise<DockerRemoveResult> {
+  return apiFetch(storageUrl(id, "/docker/remove-images"), { method: "POST", body: JSON.stringify(body) });
+}
+
+/** Clear Docker's unused build cache last used more than `olderThanDays` (1 to 365) days ago, on the daemon's own builder. */
+export function pruneDockerBuilderCache(id: string, body: StorageElevation & { olderThanDays: number }): Promise<DockerBuilderPruneResult> {
+  return apiFetch(storageUrl(id, "/docker/prune-builder-cache"), { method: "POST", body: JSON.stringify(body) });
 }
 
 // ─── Hermes update preview ───────────────────────────────
@@ -705,6 +1000,11 @@ export function updateLauncher(
   });
 }
 
+/** Save the order of a Spark's model list (the full list of launcher ids, first to last). */
+export function reorderLaunchers(sparkId: string, order: string[]): Promise<{ launchers: LlmLauncher[] }> {
+  return apiFetch(`${launchersBase(sparkId)}/order`, { method: "PUT", body: JSON.stringify({ order }) });
+}
+
 export function removeLauncher(sparkId: string, launcherId: string): Promise<{ success: boolean }> {
   return apiFetch(`${launchersBase(sparkId)}/${encodeURIComponent(launcherId)}`, { method: "DELETE" });
 }
@@ -722,6 +1022,14 @@ export function readLauncherJob(sparkId: string, jobId: string, since = 0): Prom
 /** Stop watching the active job. A start script keeps running on the Spark. */
 export function cancelLauncherJob(sparkId: string): Promise<{ success: boolean }> {
   return apiFetch(`${launchersBase(sparkId)}/jobs/active`, { method: "DELETE" });
+}
+
+/**
+ * "Discover on this Spark": scan the dashboard's own unit for launchable model
+ * folders, ollama weights and HF-cache repos (server caches the scan 15 s).
+ */
+export function discoverModels(): Promise<ModelDiscoveryResponse> {
+  return apiFetch("/api/model-launcher/discover");
 }
 
 // ─── Tool Eval ───────────────────────────────────────────
@@ -827,6 +1135,26 @@ export function fetchToolEvalResult(sparkId: string, runId: string): Promise<{ r
   return teFetch(`${teBase(sparkId)}/runs/${encodeURIComponent(runId)}/result`);
 }
 
+export function fetchOccupancyHelpers(): Promise<{ helpers: OccupancyHelper[] }> {
+  return apiFetch("/api/occupancy/helpers");
+}
+
+export function saveOccupancyHelpers(helpers: OccupancyHelperInput[]): Promise<{ helpers: OccupancyHelper[] }> {
+  return apiFetch("/api/occupancy/helpers", { method: "PUT", body: JSON.stringify({ helpers }) });
+}
+
+export function deleteOccupancyHelper(id: string): Promise<{ helpers: OccupancyHelper[] }> {
+  return apiFetch(`/api/occupancy/helpers/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/** Connection check. The response is coverage and a count; it has no session titles. */
+export function checkOccupancyHelper(url: string, token = ""): Promise<OccupancyCheck> {
+  return apiFetch("/api/occupancy/helpers/check", {
+    method: "POST",
+    body: JSON.stringify({ url, token }),
+  });
+}
+
 export function deleteToolEvalRun(sparkId: string, runId: string): Promise<{ success: boolean }> {
   return teFetch(`${teBase(sparkId)}/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
 }
@@ -851,368 +1179,6 @@ export function getGpuHistory(sparkId: string, windowMs: number): Promise<GpuHis
   return apiFetch<GpuHistoryResponse>(`/api/sparks/${encodeURIComponent(sparkId)}/gpu-history?windowMs=${Math.round(windowMs)}`);
 }
 
-// ─── Security scans (VulnHunter) ─────────────────────────
-const vhBase = (sparkId: string) => `/api/sparks/${encodeURIComponent(sparkId)}/vulnhunt`;
-const vhRun = (sparkId: string, runId: string) => `${vhBase(sparkId)}/runs/${encodeURIComponent(runId)}`;
-
-/** Like apiFetch, but keeps the status code, a busy job (409) and the `canForce` flag of a failed response. */
-async function vhFetch<T>(path: string, opts?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (opts?.body) headers["Content-Type"] = "application/json";
-  const res = await fetch(`${BASE}${path}`, { ...opts, headers: { ...headers, ...authHeaders() } });
-  if (!res.ok) {
-    if (res.status === 401) reportAuthRequired();
-    const body = await res.json().catch(() => ({}) as Record<string, unknown>);
-    const active = body.active && typeof body.active === "object" ? (body.active as Partial<VulnHuntJob>) : null;
-    throw new VulnHuntApiError(
-      (typeof body.error === "string" && body.error) || res.statusText || `HTTP ${res.status}`,
-      res.status,
-      active,
-      body.canForce === true
-    );
-  }
-  return res.json();
-}
-
-export function fetchVulnHuntSetup(): Promise<VulnHuntSetup> {
-  return vhFetch("/api/vulnhunt/setup");
-}
-
-export function fetchVulnHuntStatus(sparkId: string): Promise<VulnHuntStatus> {
-  return vhFetch(`${vhBase(sparkId)}/status`);
-}
-
-export function listVulnHuntRuns(sparkId: string): Promise<{ runs: VulnHuntRun[]; active: VulnHuntJob | null }> {
-  return vhFetch(`${vhBase(sparkId)}/runs`);
-}
-
-export function startVulnHuntScan(sparkId: string, req: VulnHuntScanRequest): Promise<{ run: VulnHuntRun; job: VulnHuntJob }> {
-  return vhFetch(`${vhBase(sparkId)}/runs`, { method: "POST", body: JSON.stringify(req) });
-}
-
-export function readVulnHuntStream(sparkId: string, runId: string, lineSince = 0): Promise<VulnHuntStreamRead> {
-  return vhFetch(`${vhRun(sparkId, runId)}/stream?lineSince=${lineSince}`);
-}
-
-export function fetchVulnHuntReport(sparkId: string, runId: string): Promise<{ run: VulnHuntRun | null; report: VulnHuntReportBundle }> {
-  return vhFetch(`${vhRun(sparkId, runId)}/report`);
-}
-
-export function attachVulnHuntScan(sparkId: string, runId: string): Promise<{ job: VulnHuntJob }> {
-  return vhFetch(`${vhRun(sparkId, runId)}/attach`, { method: "POST", body: "{}" });
-}
-
-/** Rejects when the unit did not stop the scan (the server answers 200 with `success: false` then). */
-export async function stopVulnHuntScan(sparkId: string, runId: string): Promise<{ success: boolean; output?: string }> {
-  const res = await vhFetch<{ success: boolean; output?: string }>(`${vhRun(sparkId, runId)}/stop`, { method: "POST", body: "{}" });
-  if (!res.success) {
-    const why = (res.output ?? "").trim();
-    throw new Error(why === "not running" ? "The scan is not running on the unit any more." : why ? `The unit did not stop the scan: ${why.slice(0, 200)}` : "The unit did not stop the scan.");
-  }
-  return res;
-}
-
-export function refreshVulnHuntScan(
-  sparkId: string,
-  runId: string
-): Promise<{ state: { state: "running" | "gone" | "finished" | "unknown"; exitCode?: number }; run: VulnHuntRun | null }> {
-  return vhFetch(`${vhRun(sparkId, runId)}/refresh`, { method: "POST", body: "{}" });
-}
-
-/** `force` deletes a scan whose state the server could not confirm (after a 409 with `canForce`). */
-export function deleteVulnHuntScan(sparkId: string, runId: string, force = false): Promise<{ success: boolean }> {
-  return vhFetch(`${vhRun(sparkId, runId)}${force ? "?force=1" : ""}`, { method: "DELETE" });
-}
-
-/** Stop watching the live job; a scan keeps going on the unit. */
-/** Install (or update) VulnHunter on the unit; `{ harness }` also sets up that harness's skill and wrapper. 400/403/409 come back as VulnHuntApiError with the server's message. */
-export function installVulnHunt(sparkId: string, req: VulnHuntInstallRequest): Promise<VulnHuntInstallStarted> {
-  return vhFetch(`${vhBase(sparkId)}/install`, { method: "POST", body: JSON.stringify(req) });
-}
-
-/** The latest install job and its output since `lineSince`; null when no install has run since the dashboard started. */
-export async function readVulnHuntInstallStream(sparkId: string, lineSince = 0): Promise<VulnHuntInstallStream | null> {
-  try {
-    return await vhFetch<VulnHuntInstallStream>(`${vhBase(sparkId)}/install/stream?lineSince=${lineSince}`);
-  } catch (e) {
-    if (e instanceof VulnHuntApiError && e.status === 404) return null;
-    throw e;
-  }
-}
-
-/** Save the harness command on the unit. Write-only: the dashboard never reads it back. */
-export function saveVulnHuntHostCommand(sparkId: string, command: string): Promise<{ success: boolean }> {
-  return vhFetch(`${vhBase(sparkId)}/host-command`, { method: "PUT", body: JSON.stringify({ command }) });
-}
-
-export function clearVulnHuntHostCommand(sparkId: string): Promise<{ success: boolean }> {
-  return vhFetch(`${vhBase(sparkId)}/host-command`, { method: "DELETE" });
-}
-
-export function cancelVulnHuntWatch(sparkId: string): Promise<{ success: boolean }> {
-  return vhFetch(`${vhBase(sparkId)}/watch`, { method: "DELETE" });
-}
-
-// ─── REA (Reverse Engineer Anything) tool ────────────────
-import type {
-  ReaInstallStream,
-  ReaJob,
-  ReaResultSummary,
-  ReaRun,
-  ReaRunRequest,
-  ReaSetup,
-  ReaSpec,
-  ReaStatus,
-  ReaStreamRead,
-  ReaUploadCommitted,
-  ReaUploadCreated,
-  ReaViewQuery,
-} from "./types";
-import { ReaApiError } from "./types";
-
-const reaBase = (sparkId: string) => `/api/sparks/${encodeURIComponent(sparkId)}/rea`;
-const reaRun = (sparkId: string, runId: string) => `${reaBase(sparkId)}/runs/${encodeURIComponent(runId)}`;
-const reaUpload = (sparkId: string, uploadId: string) => `${reaBase(sparkId)}/uploads/${encodeURIComponent(uploadId)}`;
-
-const reaForbiddenListeners = new Set<() => void>();
-/** Called after any REA call answered 403 (the opt-in was switched off while the page was open). Returns the unsubscribe. */
-export function onReaForbidden(fn: () => void): () => void {
-  reaForbiddenListeners.add(fn);
-  return () => {
-    reaForbiddenListeners.delete(fn);
-  };
-}
-function notifyReaForbidden() {
-  for (const fn of Array.from(reaForbiddenListeners)) {
-    try {
-      fn();
-    } catch {
-      /* a listener must not break the call */
-    }
-  }
-}
-
-async function reaError(res: Response): Promise<ReaApiError> {
-  if (res.status === 401) reportAuthRequired();
-  if (res.status === 403) notifyReaForbidden();
-  const body = await res.json().catch(() => ({}) as Record<string, unknown>);
-  const active = body.active && typeof body.active === "object" ? (body.active as Partial<ReaJob>) : null;
-  return new ReaApiError(
-    (typeof body.error === "string" && body.error) || res.statusText || `HTTP ${res.status}`,
-    res.status,
-    active,
-    body.canForce === true
-  );
-}
-
-/** Like apiFetch, but keeps the status code, a busy job (409) and the `canForce` flag of a failed response. */
-async function reaFetch<T>(path: string, opts?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (opts?.body) headers["Content-Type"] = "application/json";
-  const res = await fetch(`${BASE}${path}`, { ...opts, headers: { ...headers, ...authHeaders() } });
-  if (!res.ok) throw await reaError(res);
-  return res.json();
-}
-
-export function fetchReaSetup(): Promise<ReaSetup> {
-  return reaFetch("/api/rea/setup");
-}
-
-export function fetchReaSpec(): Promise<ReaSpec> {
-  return reaFetch("/api/rea/spec");
-}
-
-export function fetchReaStatus(sparkId: string): Promise<ReaStatus> {
-  return reaFetch(`${reaBase(sparkId)}/status`);
-}
-
-export function installRea(sparkId: string): Promise<{ job: ReaJob; version: string }> {
-  return reaFetch(`${reaBase(sparkId)}/install`, { method: "POST", body: "{}" });
-}
-
-/** The latest install job and its output since `lineSince`; null when none has run since the dashboard started. */
-export async function readReaInstallStream(sparkId: string, lineSince = 0): Promise<ReaInstallStream | null> {
-  try {
-    return await reaFetch<ReaInstallStream>(`${reaBase(sparkId)}/install/stream?lineSince=${lineSince}`);
-  } catch (e) {
-    if (e instanceof ReaApiError && e.status === 404) return null;
-    throw e;
-  }
-}
-
-/** Install Ghidra (and a JDK 21 when the unit has none) on the unit. Streamed through readReaGhidraInstallStream. */
-export function installReaGhidra(sparkId: string): Promise<{ job: ReaJob; version: string }> {
-  return reaFetch(`${reaBase(sparkId)}/ghidra/install`, { method: "POST", body: "{}" });
-}
-
-/** The latest Ghidra install job and its output since `lineSince`; null when none has run since the dashboard started. */
-export async function readReaGhidraInstallStream(sparkId: string, lineSince = 0): Promise<ReaInstallStream | null> {
-  try {
-    return await reaFetch<ReaInstallStream>(`${reaBase(sparkId)}/ghidra/install/stream?lineSince=${lineSince}`);
-  } catch (e) {
-    if (e instanceof ReaApiError && e.status === 404) return null;
-    throw e;
-  }
-}
-
-export function listReaRuns(sparkId: string): Promise<{ runs: ReaRun[]; active: ReaJob | null }> {
-  return reaFetch(`${reaBase(sparkId)}/runs`);
-}
-
-export function startReaRun(sparkId: string, req: ReaRunRequest): Promise<{ run: ReaRun; job: ReaJob }> {
-  return reaFetch(`${reaBase(sparkId)}/runs`, { method: "POST", body: JSON.stringify(req) });
-}
-
-export function readReaStream(sparkId: string, runId: string, lineSince = 0): Promise<ReaStreamRead> {
-  return reaFetch(`${reaRun(sparkId, runId)}/stream?lineSince=${lineSince}`);
-}
-
-/** 409 while the run is still going. */
-export function fetchReaResult(sparkId: string, runId: string): Promise<{ run: ReaRun | null; summary: ReaResultSummary }> {
-  return reaFetch(`${reaRun(sparkId, runId)}/result`);
-}
-
-/** One bounded page of a run's result (400 when the workflow has no paged view). */
-export function fetchReaView(sparkId: string, runId: string, q: ReaViewQuery = {}): Promise<{ view: unknown }> {
-  const p = new URLSearchParams();
-  if (q.kind === "summary") p.set("kind", "summary");
-  if (q.collection) p.set("collection", q.collection);
-  if (q.facet) p.set("facet", q.facet);
-  if (q.offset !== undefined) p.set("offset", String(q.offset));
-  if (q.limit !== undefined) p.set("limit", String(q.limit));
-  const qs = p.toString();
-  return reaFetch(`${reaRun(sparkId, runId)}/view${qs ? `?${qs}` : ""}`);
-}
-
-export function attachReaRun(sparkId: string, runId: string): Promise<{ job: ReaJob }> {
-  return reaFetch(`${reaRun(sparkId, runId)}/attach`, { method: "POST", body: "{}" });
-}
-
-/** Rejects when the unit did not stop the run (a 200 with `success: false`). */
-export async function stopReaRun(sparkId: string, runId: string): Promise<{ success: boolean; output?: string }> {
-  const res = await reaFetch<{ success?: boolean; output?: string }>(`${reaRun(sparkId, runId)}/stop`, { method: "POST", body: "{}" });
-  if (res.success === false) {
-    const why = (res.output ?? "").trim();
-    throw new Error(why === "not running" ? "The run is not running on the unit any more." : why ? `The unit did not stop the run: ${why.slice(0, 200)}` : "The unit did not stop the run.");
-  }
-  return { success: true, output: res.output };
-}
-
-export function refreshReaRun(
-  sparkId: string,
-  runId: string
-): Promise<{ state: { state: "running" | "gone" | "finished" | "unknown"; exitCode?: number }; run: ReaRun | null }> {
-  return reaFetch(`${reaRun(sparkId, runId)}/refresh`, { method: "POST", body: "{}" });
-}
-
-/** `force` deletes a run whose state the server could not confirm (after a 409 with `canForce`). */
-export function deleteReaRun(sparkId: string, runId: string, force = false): Promise<{ success: boolean }> {
-  return reaFetch(`${reaRun(sparkId, runId)}${force ? "?force=1" : ""}`, { method: "DELETE" });
-}
-
-/** Stop watching the live job; a run keeps going on the unit. */
-export function cancelReaWatch(sparkId: string): Promise<{ success: boolean }> {
-  return reaFetch(`${reaBase(sparkId)}/watch`, { method: "DELETE" });
-}
-
-/** Path of the export download (the browser needs the auth header, so use `downloadReaExport` for a click). */
-export function exportReaUrl(sparkId: string, runId: string): string {
-  return `${reaRun(sparkId, runId)}/export`;
-}
-
-/** Fetch the export with the auth header and hand it to the browser as a file download. */
-export async function downloadReaExport(sparkId: string, runId: string): Promise<void> {
-  const res = await fetch(`${BASE}${exportReaUrl(sparkId, runId)}`, { headers: authHeaders() });
-  if (!res.ok) throw await reaError(res);
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  try {
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${runId}.json`;
-    a.rel = "noopener";
-    document.body.append(a);
-    a.click();
-    a.remove();
-  } finally {
-    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
-  }
-}
-
-export function compareReaRuns(sparkId: string, leftRunId: string, rightRunId: string): Promise<{ result: unknown }> {
-  return reaFetch(`${reaBase(sparkId)}/compare`, { method: "POST", body: JSON.stringify({ leftRunId, rightRunId }) });
-}
-
-export function createReaUpload(sparkId: string): Promise<ReaUploadCreated> {
-  return reaFetch(`${reaBase(sparkId)}/uploads`, { method: "POST", body: "{}" });
-}
-
-export interface PutReaUploadOptions {
-  /** The file is a .zip / .tar / .tar.gz / .tgz archive to extract on commit. */
-  archive?: boolean;
-  onProgress?: (loaded: number, total: number) => void;
-  signal?: AbortSignal;
-}
-
-/** One file as a raw (not multipart) PUT body, with upload progress and abort. Rejects with a ReaApiError (status 0: network or abort). */
-export function putReaUploadFile(
-  sparkId: string,
-  uploadId: string,
-  relPath: string,
-  body: Blob,
-  opts: PutReaUploadOptions = {}
-): Promise<{ path: string; bytes: number; sha256: string }> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    const q = `path=${encodeURIComponent(relPath)}${opts.archive ? "&archive=1" : ""}`;
-    xhr.open("PUT", `${BASE}${reaUpload(sparkId, uploadId)}/files?${q}`);
-    for (const [k, v] of Object.entries(authHeaders())) xhr.setRequestHeader(k, v);
-    xhr.setRequestHeader("Content-Type", "application/octet-stream");
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) opts.onProgress?.(e.loaded, e.total);
-    };
-    const onAbort = () => xhr.abort();
-    if (opts.signal) {
-      if (opts.signal.aborted) return reject(new ReaApiError("Upload cancelled", 0));
-      opts.signal.addEventListener("abort", onAbort, { once: true });
-    }
-    const done = () => opts.signal?.removeEventListener("abort", onAbort);
-    xhr.onload = () => {
-      done();
-      let parsed: Record<string, unknown> = {};
-      try {
-        parsed = JSON.parse(xhr.responseText || "{}");
-      } catch {
-        /* not JSON */
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        opts.onProgress?.(body.size, body.size);
-        return resolve(parsed as { path: string; bytes: number; sha256: string });
-      }
-      if (xhr.status === 401) reportAuthRequired();
-      if (xhr.status === 403) notifyReaForbidden();
-      reject(new ReaApiError((typeof parsed.error === "string" && parsed.error) || xhr.statusText || `HTTP ${xhr.status}`, xhr.status));
-    };
-    xhr.onerror = () => {
-      done();
-      reject(new ReaApiError("The upload could not reach the dashboard.", 0));
-    };
-    xhr.onabort = () => {
-      done();
-      reject(new ReaApiError("Upload cancelled", 0));
-    };
-    xhr.send(body);
-  });
-}
-
-export function commitReaUpload(sparkId: string, uploadId: string): Promise<ReaUploadCommitted> {
-  return reaFetch(`${reaUpload(sparkId, uploadId)}/commit`, { method: "POST", body: "{}" });
-}
-
-export function deleteReaUpload(sparkId: string, uploadId: string): Promise<{ success: boolean }> {
-  return reaFetch(reaUpload(sparkId, uploadId), { method: "DELETE" });
-}
-
 /** The 48 h / 30 d unit history (Settings → Metrics history; `{ enabled: false }` while off). */
 export function getUnitHistory(sparkId: string, range: MetricsHistoryRange): Promise<MetricsHistoryResponse> {
   return apiFetch<MetricsHistoryResponse>(`/api/sparks/${encodeURIComponent(sparkId)}/history?range=${range}`);
@@ -1231,4 +1197,17 @@ export function setServiceAction(
     `/api/sparks/${encodeURIComponent(sparkId)}/services/${encodeURIComponent(serviceId)}/${action}`,
     { method: "POST" }
   );
+}
+
+/** Install the pinned spark-attic release after explicit user confirmation. */
+export function installSparkAttic(id: string, sudoPassword?: string): Promise<{ success: boolean }> {
+  return apiFetch(`/api/sparks/${encodeURIComponent(id)}/attic/install`, { method: "POST", body: JSON.stringify({ confirm: true, stopDesktopConfirmed: true, ...(sudoPassword ? { sudoPassword } : {}) }) });
+}
+
+export function fetchAtticInstallFlags(id: string): Promise<{ passwordAllowed: boolean; plainPasswordAllowed: boolean }> {
+  return apiFetch(`/api/sparks/${encodeURIComponent(id)}/attic/install`);
+}
+
+export function fetchAtticInstallStatus(id: string): Promise<{ installed: boolean | null }> {
+  return apiFetch(`/api/sparks/${encodeURIComponent(id)}/attic/status`);
 }

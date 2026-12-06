@@ -7,6 +7,7 @@ import {
   coarsen,
   finite,
   isKnownKey,
+  keepsActiveCount,
   parseLlmKey,
   statOf,
   statOut,
@@ -258,8 +259,9 @@ class GpuSeries {
  * install that never enables it never gets the file, and turning it off stops the writes. There is deliberately no raw tier for these series: 8 h of 2 s
  * samples for ~13 series would add ~2–3 MB of heap and a multi-MB file per unit for detail the
  * 1-minute avg/max already summarises; the GPU chart keeps its 8 h of raw readings.
- * Worst case with every bucket full: ~0.65 MB of heap and ~1 MB on disk per unit, plus ~0.17 MB
- * of heap and ~0.3 MB on disk per LLM endpoint.
+ * Worst case with every bucket full: ~0.75 MB of heap and ~1.3 MB on disk per unit, plus ~0.17 MB
+ * of heap and ~0.3 MB on disk per LLM endpoint. The disk budget is nearly spent at that size, so a
+ * further series needs a retention/tier decision, not just a key added to UNIT_SERIES.
  *
  * Persistence is asynchronous (fs.promises, temp + rename, one unit serialized per event-loop
  * turn) every few minutes, coalesced (one save in flight at a time; a revision counter decides
@@ -420,7 +422,12 @@ export class UnitHistory {
             const max = col.max?.[i];
             if (!(Number.isInteger(n) && n > 0) || !finite(avg) || !finite(max)) continue;
             const min = finite(col.min?.[i]) ? col.min[i] : avg;
-            stats.set(key, { sum: avg * n, max, min, n });
+            const stat = { sum: avg * n, max, min, n };
+            const activeCount = col.activeCount?.[i];
+            if (keepsActiveCount(key) && Number.isInteger(activeCount) && activeCount >= 0 && activeCount <= n && avg >= 0) {
+              stat.activeCount = activeCount;
+            }
+            stats.set(key, stat);
           }
           if (stats.size > 0) {
             unit.tiers[idx].ring.put(t, stats);
@@ -475,7 +482,7 @@ export class UnitHistory {
           tier.open = null;
         }
         if (!tier.open) tier.open = { t: bucketT, stats: new Map() };
-        for (const k of keys) addToStats(tier.open.stats, k, statOf(values[k]));
+        for (const k of keys) addToStats(tier.open.stats, k, statOf(values[k], k));
       });
       this._tiersRev++;
     }

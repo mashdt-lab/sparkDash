@@ -72,6 +72,8 @@ test("extractSample reads every series from a GB10 snapshot", () => {
     gpuPower: 62.5,
     memUsedMB: 114_000,
     memFreeMB: 7_400,
+    memGpuMB: 98_000,
+    memSysMB: 16_000,
     cpuUtil: 12.5,
     cpuTemp: 48,
     netRx: 1_000,
@@ -80,6 +82,25 @@ test("extractSample reads every series from a GB10 snapshot", () => {
     [llmKey(8888, "prefillTps")]: 1_800,
     [llmKey(8888, "kvUsage")]: 0.05,
   });
+});
+
+test("a discrete host records no memory split: its used figure is the GPU's alone", () => {
+  const snap = {
+    id: "h",
+    kind: "host",
+    platform: "linux",
+    online: true,
+    llmPorts: [],
+    metrics: {
+      gpu: { usage: 10, temperature: 40, power: { draw: 20 }, vram: { used: 2_000, total: 8_000 } },
+      ram: { used: 20_000, total: 64_000 },
+    },
+  };
+  const v = extractSample(snap);
+  assert.equal(v.memUsedMB, 2_000);
+  assert.equal(v.memFreeMB, 6_000);
+  assert.equal("memGpuMB" in v, false);
+  assert.equal("memSysMB" in v, false);
 });
 
 test("extractSample matches LLM readings to ports by the port they carry, not by position", () => {
@@ -98,6 +119,17 @@ test("extractSample matches LLM readings to ports by the port they carry, not by
 
 test("an offline unit is a gap, not zeros", () => {
   assert.equal(extractSample(gb10Snapshot({ online: false })), null);
+});
+
+test("an LLM poll whose stats could not be read is a gap, not a zero rate", () => {
+  const snap = gb10Snapshot();
+  snap.metrics.llm = [{ available: true, measurementValid: false, generationTps: 0, prefillTps: 0, kvCacheUsage: 0.4 }];
+  const v = extractSample(snap);
+  assert.equal(v[llmKey(8888, "genTps")], undefined);
+  assert.equal(v[llmKey(8888, "prefillTps")], undefined);
+  assert.equal(v[llmKey(8888, "kvUsage")], undefined);
+  snap.metrics.llm[0].measurementValid = true;
+  assert.equal(extractSample(snap)[llmKey(8888, "genTps")], 0, "a readable idle engine is a real zero");
 });
 
 test("failed, stale or unavailable readings are skipped, never recorded as zero", () => {
@@ -140,6 +172,34 @@ test("memory headroom follows the VRAM breakdown semantics", () => {
     }),
     { usedMB: 10, freeMB: 70 }
   );
+});
+
+test("a macOS host is judged as unified, so its free memory is not total minus the GPU share", () => {
+  // A Mac is configured `kind: "host"` but shares one pool, and its vram.used carries only the
+  // GPU's share. Judged as discrete, free would be 512 GB − 71 GB = 441 GB while the CPU side
+  // holds 114 GB, so a Mac close to OOM would chart as having plenty of headroom.
+  const mac = {
+    kind: "host",
+    platform: "darwin",
+    metrics: {
+      unifiedMemory: { total: 524_288, gpuUsed: 71_400, cpuUsed: 118_256, available: 334_632 },
+      gpu: { temperature: 50, usage: 20, power: { draw: 15 }, vram: { used: 71_400, total: 524_288, available: 334_632 } },
+    },
+  };
+  assert.deepEqual(memoryReading(mac), {
+    usedMB: 189_656,
+    freeMB: 334_632,
+    gpuMB: 71_400,
+    sysMB: 118_256,
+  });
+
+  // A non-Apple host keeps the discrete rule: free = total − used.
+  const pc = {
+    kind: "host",
+    platform: "linux",
+    metrics: { gpu: { temperature: 40, usage: 1, power: { draw: 30 }, vram: { used: 90_000, total: 97_887, available: 500_000 } } },
+  };
+  assert.deepEqual(memoryReading(pc), { usedMB: 90_000, freeMB: 7_887 });
 });
 
 test("network uses the primary interface, else the sum of shown interfaces", () => {
@@ -240,7 +300,7 @@ test("LLM series are grouped per endpoint", () => {
   );
   const res = s.query("a", "1h", T0);
   assert.deepEqual(res.llm.map((e) => e.port), [8888, 30000]);
-  assert.deepEqual(res.llm[0].points, [{ t: T0, genTps: { avg: 40, max: 40 }, kvUsage: { avg: 0.25, max: 0.25 } }]);
+  assert.deepEqual(res.llm[0].points, [{ t: T0, genTps: { avg: 40, max: 40, activeSum: 40, activeCount: 1 }, kvUsage: { avg: 0.25, max: 0.25 } }]);
   assert.deepEqual(res.points, [{ t: T0, gpuUtil: { avg: 5, max: 5 } }]);
 });
 
@@ -300,7 +360,7 @@ test("save() round-trips the tiers asynchronously, open buckets included, mode 0
   assert.deepEqual(res.points, [
     { t: T0, gpuUtil: { avg: 30, max: 50 }, memFreeMB: { avg: 6_000, max: 8_000, min: 4_000 } },
   ]);
-  assert.deepEqual(res.llm, [{ port: 8888, points: [{ t: T0, genTps: { avg: 40, max: 50 } }] }]);
+  assert.deepEqual(res.llm, [{ port: 8888, points: [{ t: T0, genTps: { avg: 40, max: 50, activeSum: 80, activeCount: 2 } }] }]);
 });
 
 test("unit ids like __proto__, constructor and toString round-trip through save and load", async (t) => {
@@ -464,6 +524,7 @@ test("the worst-case tiers stay within the documented size", () => {
   const s = store();
   const values = {
     gpuUtil: 87.25, gpuTemp: 61.5, gpuPower: 72.31, memUsedMB: 114_532, memFreeMB: 7_412,
+    memGpuMB: 98_000, memSysMB: 16_532,
     cpuUtil: 13.75, cpuTemp: 58.5, ramUsedMB: 20_481, netRx: 1_234_567, netTx: 987_654,
     [llmKey(8888, "genTps")]: 41.37, [llmKey(8888, "prefillTps")]: 1_803.2, [llmKey(8888, "kvUsage")]: 0.0513,
   };
@@ -477,7 +538,7 @@ test("the worst-case tiers stay within the documented size", () => {
     s.recordSample([unit], at);
   }
   const bytes = Buffer.byteLength(JSON.stringify(s.serializeTiers(T0 + 30 * DAY)));
-  // Documented in UnitHistory.js: ~1 MB per unit + ~0.3 MB per endpoint on disk.
+  // Documented in UnitHistory.js: ~1.3 MB per unit + ~0.3 MB per endpoint on disk.
   assert.ok(bytes < 1.4 * 1024 * 1024, `worst case ${bytes} bytes`);
 });
 
@@ -494,4 +555,34 @@ test("turning the setting off stops tier writes, buckets still pending included"
   enabled = true;
   assert.equal(s.flush(), true, "turned on again before a restart: the pending buckets are written");
   assert.deepEqual(JSON.parse(fs.readFileSync(tiersFile, "utf8")).units.a["1m"].t, [T0]);
+});
+
+test("active throughput counts positive polls across buckets and survives a restart", (t) => {
+  const tiersFile = path.join(tmpDir(t), "metrics-history.json");
+  const s = store({ tiersFile });
+  const decode = llmKey(8888, "genTps");
+  const prefill = llmKey(8888, "prefillTps");
+  for (let i = 0; i < 8; i++) {
+    const at = T0 + Math.floor(i / 4) * MINUTE + (i % 4) * 10_000;
+    rec(s, at, { [decode]: i < 2 ? 60 : 0, [prefill]: i < 2 ? 1000 : 0 }, { llmPorts: [8888] });
+  }
+  s.flush();
+  const now = T0 + 2 * MINUTE;
+  const reopened = store({ tiersFile, at: now });
+  for (const range of ["24h", "7d"]) {
+    const [point] = reopened.query("a", range, now).llm[0].points;
+    assert.deepEqual(point.genTps, { avg: 15, max: 60, activeSum: 120, activeCount: 2 });
+    assert.deepEqual(point.prefillTps, { avg: 250, max: 1000, activeSum: 2000, activeCount: 2 });
+  }
+  assert.deepEqual(reopened.query("a", "1h", now).llm[0].points[1].genTps,
+    { avg: 0, max: 0, activeSum: 0, activeCount: 0 });
+
+  const legacy = JSON.parse(fs.readFileSync(tiersFile, "utf8"));
+  for (const tier of Object.values(legacy.units.a)) {
+    delete tier.series[decode].activeCount;
+  }
+  fs.writeFileSync(tiersFile, JSON.stringify(legacy));
+  const old = store({ tiersFile, at: now });
+  rec(old, T0 + MINUTE + 45_000, { [decode]: 30 }, { llmPorts: [8888] });
+  assert.deepEqual(old.query("a", "24h", now).llm[0].points[0].genTps, { avg: 16.67, max: 60 });
 });

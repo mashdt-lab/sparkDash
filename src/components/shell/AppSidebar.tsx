@@ -1,5 +1,6 @@
 import { BenchIcon } from "../bench/BenchIcon";
 import { useEffect, useMemo, useState, type MouseEvent } from "react";
+import { useTranslation } from "react-i18next";
 import {
   DndContext,
   KeyboardSensor,
@@ -8,6 +9,7 @@ import {
   useSensor,
   useSensors,
   type DragEndEvent,
+  type Announcements,
 } from "@dnd-kit/core";
 import {
   SortableContext,
@@ -18,13 +20,14 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import type { AuthMode, SparkSnapshot } from "../../api/types";
-import { ACTIVITY_ID, ENERGY_ID, GPU_COMPARE_ID, OVERVIEW_ID, SERVICES_ID, SHOWCASE_ID, TEMPS_ID, TOKENS_ID, benchId, idToPath, toolId } from "../../constants";
-import { BENCH_TYPES } from "../bench/benchCatalog";
-import { TOOL_TYPES } from "../tools/toolsCatalog";
-import { ActivityIcon, BoltIcon, ChevronDownIcon, GearIcon, GithubIcon, GlobeIcon, GridIcon, LaunchIcon, ListIcon, MicroscopeIcon, PanelLeftIcon, PlusIcon, SearchIcon, TerminalIcon, ThermometerIcon, TokensIcon, XLogoIcon } from "../ui/icons";
+import { isWorkerSpark } from "../../api/sparkRole";
+import { ACTIVITY_ID, API_KEYS_ID, TRAINING_ID, benchId, COST_ID, ENERGY_ID, GPU_COMPARE_ID, idToPath, KIOSK_ID, OVERVIEW_ID, SERVICES_ID, SHOWCASE_ID, STORAGE_ID, TEMPS_ID, TOKENS_ID } from "../../constants";
+import { NAV_BENCH_TYPES, benchNavActive } from "../bench/benchCatalog";
+import { ActivityIcon, BoltIcon, ChevronDownIcon, CoinsIcon, DiskIcon, ExpandIcon, GearIcon, GithubIcon, GlobeIcon, GridIcon, KeyIcon, LaunchIcon, ListIcon, PanelLeftIcon, PlusIcon, SearchIcon, TerminalIcon, ThermometerIcon, TokensIcon, XLogoIcon } from "../ui/icons";
 import { OpenAccessChip } from "../OpenAccessChip";
 import { ThemeSwitch } from "../ThemeSwitch";
 import { isThrottling, railSubLabel } from "./sparkSummary";
+import { useBenchLabels } from "./useBenchLabels";
 
 interface AppSidebarProps {
   sparks: SparkSnapshot[];
@@ -37,9 +40,6 @@ interface AppSidebarProps {
   /** Benchmark type whose page is showing, if any. */
   benchType?: string | null;
   onSelectBench?: (type: string) => void;
-  /** Tool type whose page is showing, if any. */
-  toolType?: string | null;
-  onSelectTool?: (type: string) => void;
   connected: boolean;
   /** Poll interval in ms for the footer caption. */
   refreshInterval?: number | null;
@@ -47,6 +47,10 @@ interface AppSidebarProps {
   authMode?: AuthMode | null;
   /** Hide the sidebar (a strip with a show button stays behind). */
   onCollapse?: () => void;
+  /** Show the opt-in API Keys entry (Settings → API Keys). */
+  showApiKeys?: boolean;
+  /** Server-controlled training progress capability. */
+  showTraining?: boolean;
 }
 
 /**
@@ -60,16 +64,26 @@ export const RAIL_KEYBOARD_CODES = {
   end: ["Space", "Enter"],
 };
 
-const RAIL_ANNOUNCEMENTS = {
-  screenReaderInstructions: {
-    draggable: "Press Enter to open this Spark. To reorder it, press M, use the arrow keys to move it, then Enter to drop it or Escape to cancel.",
-  },
-};
-
 function dotClass(spark: SparkSnapshot): string {
   if (!spark.online) return "sdot sdot--off";
   if (isThrottling(spark)) return "sdot sdot--warn";
   return "sdot";
+}
+
+/**
+ * Strata exposes explicit activity flags when it has no current decode window.
+ * A zero decode rate during either state is not an idle throughput reading, so
+ * keep the rail from presenting it as a measured 0.0 tok/s.
+ */
+function sidebarSubLabel(spark: SparkSnapshot, labels: { offline: string; worker: string; prefill: string; decode: string }): string {
+  if (!spark.online) return railSubLabel(spark, labels);
+  if (isWorkerSpark(spark)) return labels.worker;
+  const llm = Array.isArray(spark.metrics.llm) ? spark.metrics.llm.find((entry) => entry.available) : null;
+  if (llm?.backend === "strata" && !(Number.isFinite(llm.generationTps) && llm.generationTps > 0)) {
+    if (llm.prefillActive) return labels.prefill;
+    if (llm.decodeActive) return labels.decode;
+  }
+  return railSubLabel(spark, labels);
 }
 
 /**
@@ -117,10 +131,16 @@ function RailSpark({
   spark,
   isActive,
   onSelect,
+  statusLabels,
+  dragTitle,
+  sortableLabel,
 }: {
   spark: SparkSnapshot;
   isActive: boolean;
   onSelect: (id: string) => void;
+  statusLabels: { offline: string; offlineTooltip: string; worker: string; prefill: string; decode: string };
+  dragTitle: string;
+  sortableLabel: string;
 }) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } =
     useSortable({ id: spark.id });
@@ -139,13 +159,13 @@ function RailSpark({
         className="flex min-w-0 flex-1 items-center gap-2.5 border-0 bg-transparent p-0 text-left text-inherit no-underline"
         onClick={inApp(() => onSelect(spark.id))}
         aria-current={isActive ? "page" : undefined}
-        aria-roledescription="sortable"
-        title={`${spark.name}${spark.online ? "" : " (offline)"}. Drag to reorder (keyboard: M).`}
+        aria-roledescription={sortableLabel}
+        title={`${spark.name}${spark.online ? "" : ` (${statusLabels.offlineTooltip})`}. ${dragTitle}`}
       >
         <i className={dotClass(spark)} aria-hidden />
         <span className="rail-item__name">{spark.name}</span>
       </a>
-      <span className="rail-item__sub">{railSubLabel(spark)}</span>
+      <span className="rail-item__sub">{sidebarSubLabel(spark, statusLabels)}</span>
     </div>
   );
 }
@@ -161,13 +181,37 @@ export function AppSidebar({
   onOpenSearch,
   benchType = null,
   onSelectBench,
-  toolType = null,
-  onSelectTool,
   connected,
   refreshInterval,
   authMode = null,
   onCollapse,
+  showApiKeys = false,
+  showTraining = false,
 }: AppSidebarProps) {
+  const { t } = useTranslation("shell");
+  const benchLabels = useBenchLabels();
+  const statusLabels = {
+    offline: t("spark.offline"),
+    offlineTooltip: t("spark.offlineTooltip"),
+    worker: t("spark.worker"),
+    prefill: t("spark.prefilling"),
+    decode: t("spark.decoding"),
+  };
+  const railAnnouncements = {
+    screenReaderInstructions: {
+      draggable: t("sidebar.dragInstructions"),
+    },
+    announcements: {
+      onDragStart: ({ active }) => t("sidebar.dragStart", { id: active.id }),
+      onDragOver: ({ active, over }) => over
+        ? t("sidebar.dragOver", { id: active.id, over: over.id })
+        : t("sidebar.dragOutside", { id: active.id }),
+      onDragEnd: ({ active, over }) => over
+        ? t("sidebar.dragEndOver", { id: active.id, over: over.id })
+        : t("sidebar.dragEnd", { id: active.id }),
+      onDragCancel: ({ active }) => t("sidebar.dragCancel", { id: active.id }),
+    } satisfies Announcements,
+  };
   const [items, setItems] = useState<string[]>(() => sparks.map((s) => s.id));
   const [dragging, setDragging] = useState(false);
   const [benchOpen, setBenchOpen] = useState(() => {
@@ -181,23 +225,6 @@ export function AppSidebar({
     setBenchOpen((open) => {
       try {
         localStorage.setItem("sparkdash.sidebar.benchOpen", open ? "0" : "1");
-      } catch {
-        /* private mode */
-      }
-      return !open;
-    });
-
-  const [toolsOpen, setToolsOpen] = useState(() => {
-    try {
-      return localStorage.getItem("sparkdash.sidebar.toolsOpen") !== "0";
-    } catch {
-      return true;
-    }
-  });
-  const toggleTools = () =>
-    setToolsOpen((open) => {
-      try {
-        localStorage.setItem("sparkdash.sidebar.toolsOpen", open ? "0" : "1");
       } catch {
         /* private mode */
       }
@@ -231,12 +258,12 @@ export function AppSidebar({
   };
 
   return (
-    <aside className="app-side" aria-label="Fleet navigation">
+    <aside className="app-side" aria-label={t("sidebar.fleetNavigation")}>
       <div className="side-head">
         <a
           href={idToPath(OVERVIEW_ID)}
           className="brand"
-          aria-label="sparkDash overview"
+          aria-label={t("nav.brandOverview")}
           onClick={(e) => {
             // Plain click navigates in-app; modifier clicks and the context menu keep the normal link behaviour.
             if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -252,31 +279,31 @@ export function AppSidebar({
           </span>
         </a>
         {onCollapse ? (
-          <button type="button" className="icon-circle side-toggle" onClick={onCollapse} title="Hide sidebar (Ctrl+B)" aria-label="Hide sidebar">
+          <button type="button" className="icon-circle side-toggle" onClick={onCollapse} title={t("sidebar.hideSidebarTitle")} aria-label={t("sidebar.hideSidebar")}>
             <PanelLeftIcon className="h-3.5 w-3.5" />
           </button>
         ) : null}
       </div>
 
       <div className="side-tools">
-        <button type="button" className="search-trigger" onClick={onOpenSearch} aria-label="Open command palette">
+        <button type="button" className="search-trigger" onClick={onOpenSearch} aria-label={t("nav.openSearch")}>
           <SearchIcon className="h-4 w-4 shrink-0" />
-          <span>Jump to…</span>
+          <span>{t("sidebar.jumpTo")}</span>
           <span className="kbd">Ctrl K</span>
         </button>
       </div>
 
       <div className="min-h-0">
         <div className="rail-label">
-          <span>Sparks</span>
-          <button type="button" onClick={onAdd} title="Add Spark / GPU host" aria-label="Add Spark or GPU host">
+          <span>{t("nav.sparks")}</span>
+          <button type="button" onClick={onAdd} title={t("sidebar.addSparkTitle")} aria-label={t("sidebar.addSpark")}>
             <PlusIcon className="h-3.5 w-3.5" />
           </button>
         </div>
         {canReorder ? (
           <DndContext
             sensors={sensors}
-            accessibility={RAIL_ANNOUNCEMENTS}
+            accessibility={railAnnouncements}
             collisionDetection={closestCenter}
             onDragStart={() => setDragging(true)}
             onDragEnd={handleDragEnd}
@@ -286,15 +313,15 @@ export function AppSidebar({
             }}
           >
             <SortableContext items={items} strategy={verticalListSortingStrategy}>
-              <nav className="rail-list" aria-label="Sparks">
+              <nav className="rail-list" aria-label={t("nav.sparks")}>
                 {ordered.map((s) => (
-                  <RailSpark key={s.id} spark={s} isActive={activeId === s.id} onSelect={onSelect} />
+                  <RailSpark key={s.id} spark={s} isActive={activeId === s.id} onSelect={onSelect} statusLabels={statusLabels} dragTitle={t("sidebar.dragTitle")} sortableLabel={t("sidebar.sortable")} />
                 ))}
               </nav>
             </SortableContext>
           </DndContext>
         ) : (
-          <nav className="rail-list" aria-label="Sparks">
+          <nav className="rail-list" aria-label={t("nav.sparks")}>
             {sparks.map((s) => (
               <div key={s.id} className={`rail-item ${activeId === s.id ? "is-active" : ""}`}>
                 <a
@@ -306,18 +333,18 @@ export function AppSidebar({
                   <i className={dotClass(s)} aria-hidden />
                   <span className="rail-item__name">{s.name}</span>
                 </a>
-                <span className="rail-item__sub">{railSubLabel(s)}</span>
+                <span className="rail-item__sub">{sidebarSubLabel(s, statusLabels)}</span>
               </div>
             ))}
           </nav>
         )}
         {sparks.length === 0 ? (
-          <p className="px-2.5 pt-1 text-xs text-muted">No Sparks yet. Use + to add one.</p>
+          <p className="px-2.5 pt-1 text-xs text-muted">{t("sidebar.noSparks")}</p>
         ) : null}
       </div>
 
       <div>
-        <div className="rail-label">Workspace</div>
+        <div className="rail-label">{t("sidebar.workspace")}</div>
         <nav className="rail-list">
           <a
             href={idToPath(OVERVIEW_ID)}
@@ -326,7 +353,7 @@ export function AppSidebar({
             aria-current={activeId === OVERVIEW_ID ? "page" : undefined}
           >
             <GridIcon className="h-4 w-4" />
-            <span className="rail-item__name">Overview</span>
+            <span className="rail-item__name">{t("nav.overview")}</span>
           </a>
           <a
             href={idToPath(SERVICES_ID)}
@@ -353,8 +380,39 @@ export function AppSidebar({
             aria-current={activeId === TOKENS_ID ? "page" : undefined}
           >
             <TokensIcon className="h-4 w-4" />
-            <span className="rail-item__name">Token totals</span>
+            <span className="rail-item__name">{t("nav.tokens")}</span>
           </a>
+          <a
+            href={idToPath(COST_ID)}
+            className={`rail-item ${activeId === COST_ID ? "is-active" : ""}`}
+            onClick={inApp(() => onSelect(COST_ID))}
+            aria-current={activeId === COST_ID ? "page" : undefined}
+          >
+            <CoinsIcon className="h-4 w-4" />
+            <span className="rail-item__name">{t("nav.cost")}</span>
+          </a>
+          {showTraining ? (
+            <a
+              href={idToPath(TRAINING_ID)}
+              className={`rail-item ${activeId === TRAINING_ID ? "is-active" : ""}`}
+              onClick={inApp(() => onSelect(TRAINING_ID))}
+              aria-current={activeId === TRAINING_ID ? "page" : undefined}
+            >
+              <ListIcon className="h-4 w-4" />
+              <span className="rail-item__name">{t("nav.training")}</span>
+            </a>
+          ) : null}
+          {showApiKeys ? (
+            <a
+              href={idToPath(API_KEYS_ID)}
+              className={`rail-item ${activeId === API_KEYS_ID ? "is-active" : ""}`}
+              onClick={inApp(() => onSelect(API_KEYS_ID))}
+              aria-current={activeId === API_KEYS_ID ? "page" : undefined}
+            >
+              <KeyIcon className="h-4 w-4" />
+              <span className="rail-item__name">{t("nav.apiKeys")}</span>
+            </a>
+          ) : null}
           <a
             href={idToPath(ENERGY_ID)}
             className={`rail-item ${activeId === ENERGY_ID ? "is-active" : ""}`}
@@ -362,7 +420,7 @@ export function AppSidebar({
             aria-current={activeId === ENERGY_ID ? "page" : undefined}
           >
             <BoltIcon className="h-4 w-4" />
-            <span className="rail-item__name">Fleet energy</span>
+            <span className="rail-item__name">{t("nav.energy")}</span>
           </a>
           <a
             href={idToPath(TEMPS_ID)}
@@ -371,7 +429,7 @@ export function AppSidebar({
             aria-current={activeId === TEMPS_ID ? "page" : undefined}
           >
             <ThermometerIcon className="h-4 w-4" />
-            <span className="rail-item__name">Temps</span>
+            <span className="rail-item__name">{t("nav.temps")}</span>
           </a>
           <a
             href={idToPath(ACTIVITY_ID)}
@@ -380,7 +438,16 @@ export function AppSidebar({
             aria-current={activeId === ACTIVITY_ID ? "page" : undefined}
           >
             <ListIcon className="h-4 w-4" />
-            <span className="rail-item__name">Activity</span>
+            <span className="rail-item__name">{t("nav.activity")}</span>
+          </a>
+          <a
+            href={idToPath(STORAGE_ID)}
+            className={`rail-item ${activeId === STORAGE_ID ? "is-active" : ""}`}
+            onClick={inApp(() => onSelect(STORAGE_ID))}
+            aria-current={activeId === STORAGE_ID ? "page" : undefined}
+          >
+            <DiskIcon className="h-4 w-4" />
+            <span className="rail-item__name">{t("nav.storage")}</span>
           </a>
           <a
             href={idToPath(SHOWCASE_ID)}
@@ -389,41 +456,14 @@ export function AppSidebar({
             aria-current={activeId === SHOWCASE_ID ? "page" : undefined}
           >
             <TerminalIcon className="h-4 w-4" />
-            <span className="rail-item__name">Showcase</span>
+            <span className="rail-item__name">{t("nav.showcase")}</span>
+          </a>
+          <a href={idToPath(KIOSK_ID)} className="rail-item" title={t("sidebar.kioskTitle")}>
+            <ExpandIcon className="h-4 w-4" />
+            <span className="rail-item__name">{t("nav.kiosk")}</span>
           </a>
         </nav>
       </div>
-
-      {onSelectTool ? (
-        <div>
-          <button
-            type="button"
-            className="rail-label rail-label--toggle"
-            onClick={toggleTools}
-            aria-expanded={toolsOpen || toolType != null}
-            aria-controls="rail-tools"
-          >
-            <span>Tools</span>
-            <ChevronDownIcon className={`h-3 w-3 transition-transform ${toolsOpen || toolType != null ? "" : "-rotate-90"}`} />
-          </button>
-          <nav className="rail-list" id="rail-tools" aria-label="Tools" hidden={!(toolsOpen || toolType != null)}>
-            {TOOL_TYPES.map((t) => (
-              <div key={t.id}>
-                <a
-                  href={idToPath(toolId(t.id))}
-                  className={`rail-item rail-item--compact ${toolType === t.id ? "is-active" : ""}`}
-                  onClick={inApp(() => onSelectTool(t.id))}
-                  aria-current={toolType === t.id ? "page" : undefined}
-                  title={t.blurb}
-                >
-                  <MicroscopeIcon className="h-3.5 w-3.5" />
-                  <span className="rail-item__name">{t.label}</span>
-                </a>
-              </div>
-            ))}
-          </nav>
-        </div>
-      ) : null}
 
       {onSelectBench ? (
         <div>
@@ -434,21 +474,21 @@ export function AppSidebar({
             aria-expanded={benchOpen || benchType != null}
             aria-controls="rail-benchmarks"
           >
-            <span>Benchmarks</span>
+            <span>{t("nav.benchmarks")}</span>
             <ChevronDownIcon className={`h-3 w-3 transition-transform ${benchOpen || benchType != null ? "" : "-rotate-90"}`} />
           </button>
-          <nav className="rail-list" id="rail-benchmarks" aria-label="Benchmarks" hidden={!(benchOpen || benchType != null)}>
-            {BENCH_TYPES.map((b) => (
+          <nav className="rail-list" id="rail-benchmarks" aria-label={t("nav.benchmarks")} hidden={!(benchOpen || benchType != null)}>
+            {NAV_BENCH_TYPES.map((b) => (
               <div key={b.id}>
                 <a
                   href={idToPath(benchId(b.id))}
-                  className={`rail-item rail-item--compact ${benchType === b.id ? "is-active" : ""}`}
+                  className={`rail-item rail-item--compact ${benchNavActive(b, benchType) ? "is-active" : ""}`}
                   onClick={inApp(() => onSelectBench(b.id))}
-                  aria-current={benchType === b.id ? "page" : undefined}
-                  title={b.blurb}
+                  aria-current={benchNavActive(b, benchType) ? "page" : undefined}
+                  title={benchLabels[b.id]?.blurb ?? b.blurb}
                 >
                   <BenchIcon id={b.id} className="h-3.5 w-3.5" />
-                  <span className="rail-item__name">{b.label}</span>
+                  <span className="rail-item__name">{benchLabels[b.id]?.label ?? b.label}</span>
                 </a>
               </div>
             ))}
@@ -461,26 +501,26 @@ export function AppSidebar({
           <nav className="rail-list">
             <button type="button" className="rail-item" onClick={onOpenSettings}>
               <GearIcon className="h-4 w-4" />
-              <span className="rail-item__name">Settings</span>
+              <span className="rail-item__name">{t("nav.settings")}</span>
             </button>
           </nav>
           <ThemeSwitch />
         </div>
         <div className="rail-conn" role="status">
           <i className={`sdot ${connected ? "" : "sdot--warn"}`} aria-hidden />
-          <span>{connected ? `Live${refreshInterval ? ` · ${Math.round(refreshInterval / 100) / 10} s poll` : ""}` : "Reconnecting…"}</span>
+          <span>{connected ? refreshInterval ? t("sidebar.livePoll", { seconds: Math.round(refreshInterval / 100) / 10 }) : t("sidebar.live") : t("sidebar.reconnecting")}</span>
         </div>
         <OpenAccessChip authMode={authMode} />
         <div className="rail-credit">
-          <span>by Mia&apos;s AI Lab</span>
+          <span>{t("sidebar.credit")}</span>
           <span className="rail-credit__links">
-            <a href="https://mia-ai.net/" target="_blank" rel="noopener noreferrer" title="Mia's AI Lab website" aria-label="Mia's AI Lab website">
+            <a href="https://mia-ai.net/" target="_blank" rel="noopener noreferrer" title={t("sidebar.website")} aria-label={t("sidebar.website")}>
               <GlobeIcon className="h-3.5 w-3.5" />
             </a>
-            <a href="https://github.com/MiaAI-Lab/sparkDash" target="_blank" rel="noopener noreferrer" title="sparkDash on GitHub" aria-label="sparkDash on GitHub">
+            <a href="https://github.com/MiaAI-Lab/sparkDash" target="_blank" rel="noopener noreferrer" title={t("sidebar.github")} aria-label={t("sidebar.github")}>
               <GithubIcon className="h-3.5 w-3.5" />
             </a>
-            <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" title="Mia's AI Lab on X" aria-label="Mia's AI Lab on X">
+            <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" title={t("sidebar.x")} aria-label={t("sidebar.x")}>
               <XLogoIcon className="h-3 w-3" />
             </a>
           </span>

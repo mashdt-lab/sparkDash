@@ -1,50 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ENERGY_ID, OVERVIEW_ID, TEMPS_ID, TOOLS_PREFIX, benchId, benchTypeOf, idToPath, initialActiveId, isPageId, isStaleSparkId, pathToId, toolId, toolTypeOf } from "./constants";
+import { benchId, benchTypeOf, ENERGY_ID, idToPath, initialActiveId, isPageId, isStaleSparkId, KIOSK_ID, OVERVIEW_ID, pathToId, STORAGE_ID, TRAINING_ID, TEMPS_ID } from "./constants";
 
 describe("route helpers", () => {
   it("round-trips ids and paths", () => {
     expect(pathToId("/energy")).toBe(ENERGY_ID);
     expect(pathToId("/temps")).toBe(TEMPS_ID);
     expect(idToPath(TEMPS_ID)).toBe("/temps");
+    expect(pathToId("/storage")).toBe(STORAGE_ID);
+    expect(idToPath(STORAGE_ID)).toBe("/storage");
+    expect(isPageId(STORAGE_ID)).toBe(true);
+    expect(pathToId("/training")).toBe(TRAINING_ID);
+    expect(idToPath(TRAINING_ID)).toBe("/training");
+    expect(isPageId(TRAINING_ID)).toBe(true);
     expect(pathToId("/spark/a%20b")).toBe("a b");
     expect(idToPath("a b")).toBe("/spark/a%20b");
     expect(pathToId(idToPath(benchId("decode")))).toBe(benchId("decode"));
     expect(pathToId("/showcase/x")).toBeNull();
+    expect(idToPath(KIOSK_ID)).toBe("/kiosk");
+    expect(pathToId("/kiosk/")).toBe(KIOSK_ID);
     expect(pathToId("/nothing-here")).toBe(OVERVIEW_ID);
-  });
-
-  it("VulnHunter is a benchmark page; the old /security link lands on it", () => {
-    expect(idToPath(benchId("vulnhunt"))).toBe("/bench/vulnhunt");
-    expect(pathToId("/bench/vulnhunt")).toBe(benchId("vulnhunt"));
-    expect(pathToId("/security")).toBe(benchId("vulnhunt"));
-    expect(pathToId("/security/")).toBe(benchId("vulnhunt"));
-    expect(isPageId(benchId("vulnhunt"))).toBe(true);
-    expect(isStaleSparkId(benchId("vulnhunt"), [], true)).toBe(false);
-  });
-
-  it("tool pages round-trip through ids and /tools/<type> paths", () => {
-    expect(toolId("rea")).toBe(`${TOOLS_PREFIX}rea`);
-    expect(toolTypeOf(toolId("rea"))).toBe("rea");
-    expect(toolTypeOf(benchId("rea"))).toBeNull();
-    expect(benchTypeOf(toolId("rea"))).toBeNull();
-    expect(toolTypeOf(null)).toBeNull();
-    expect(idToPath(toolId("rea"))).toBe("/tools/rea");
-    expect(pathToId("/tools/rea")).toBe(toolId("rea"));
-    expect(pathToId("/tools/rea/")).toBe(toolId("rea"));
-    expect(pathToId(idToPath(toolId("some-new-tool")))).toBe(toolId("some-new-tool"));
-    expect(isPageId(toolId("rea"))).toBe(true);
-    expect(isPageId("rea")).toBe(false);
-  });
-
-  it("an unknown tool type still resolves to a tool id (the page says Unknown tool); bare /tools is the Overview", () => {
-    expect(pathToId("/tools/nope")).toBe(toolId("nope"));
-    expect(pathToId("/tools")).toBe(OVERVIEW_ID);
-    expect(pathToId("/tools/a/b")).toBe(OVERVIEW_ID);
-  });
-
-  it("tool ids are never stale Spark ids", () => {
-    expect(isStaleSparkId(toolId("rea"), [], true)).toBe(false);
-    expect(isStaleSparkId(toolId("nope"), ["a"], true)).toBe(false);
   });
 
   describe("initialActiveId", () => {
@@ -52,15 +26,8 @@ describe("route helpers", () => {
     it("reads the deep link synchronously, so /energy never starts on the Overview", () => {
       vi.stubGlobal("location", { pathname: "/energy" });
       expect(initialActiveId()).toBe(ENERGY_ID);
-      vi.stubGlobal("location", { pathname: "/security" });
-      expect(initialActiveId()).toBe(benchId("vulnhunt"));
       vi.stubGlobal("location", { pathname: "/spark/alpha" });
       expect(initialActiveId()).toBe("alpha");
-    });
-    it("a reload on /tools/rea lands on the tool, never the Overview", () => {
-      vi.stubGlobal("location", { pathname: "/tools/rea" });
-      expect(initialActiveId()).toBe(toolId("rea"));
-      expect(isStaleSparkId(initialActiveId(), [], true)).toBe(false);
     });
     it("falls back to the Overview for showcase paths or a missing pathname", () => {
       vi.stubGlobal("location", { pathname: "/showcase/alpha" });
@@ -83,4 +50,12 @@ describe("route helpers", () => {
       expect(isStaleSparkId("gone", [], false)).toBe(false);
     });
   });
+});
+
+// The internal page id cannot collide with an existing valid physical-unit id.
+it("keeps a physical __training__ unit separate from the optional training page", () => {
+  expect(isPageId("__training__")).toBe(false);
+  expect(idToPath("__training__")).toBe("/spark/__training__");
+  expect(pathToId("/spark/__training__")).toBe("__training__");
+  expect(pathToId("/training")).toBe(TRAINING_ID);
 });
