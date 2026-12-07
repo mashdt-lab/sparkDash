@@ -64,7 +64,7 @@ const TENSORFOLD_CACHED_PROMPT_COUNTERS = [
   "prefix_cache_hits_total",
 ];
 /** owned_by values that are exactly an engine's own name (each is also its backend type). */
-const OWNED_BY_ENGINES = new Set(["locals", "splash", "tensorfold", "ds4", "sglang", "exl3", "q27", "freetoken", "radiance", "ninfer", "ignis", "llama-swap"]);
+const OWNED_BY_ENGINES = new Set(["locals", "splash", "tensorfold", "ds4", "sglang", "exl3", "q27", "freetoken", "radiance", "ninfer", "ignis", "llama-swap", "hibana"]);
 /** Current SGLang names first. Deprecated aliases still work but log a warning per hit. */
 const SGLANG_SERVER_INFO_PATHS = ["/server_info", "/get_server_info"];
 const SGLANG_MODEL_INFO_PATHS = ["/model_info", "/get_model_info"];
@@ -873,6 +873,8 @@ export class LlmProbe {
       if (/tensorfold/i.test(ownedBy)) return "tensorfold";
       // ninfer reports owned_by: "ninfer" and serves ninfer_* Prometheus series on /metrics.
       if (/ninfer/i.test(ownedBy)) return "ninfer";
+      // local patch: Hibana (sharar-project/hibana) reports owned_by: "hibana" and serves hibana_* counters on /metrics.
+      if (/^hibana$/i.test(ownedBy)) return "hibana";
       // ignis (gpillon/ignis) reports owned_by: "ignis" and serves ignis_* series on /ui/metrics.
       if (/^ignis$/i.test(ownedBy)) return "ignis";
       // FreeToken reports owned_by: "FreeToken".
@@ -1217,6 +1219,8 @@ export class LlmProbe {
         this.backendType = "pico";
       } else if (/ninfer/i.test(owned) && this.backendType !== "ds4") {
         this.backendType = "ninfer";
+      } else if (/^hibana$/i.test(owned) && this.backendType !== "ds4") {
+        this.backendType = "hibana";
       } else if (/^ignis$/i.test(owned) && this.backendType !== "ds4") {
         this.backendType = "ignis";
       } else if (/freetoken/i.test(owned) && this.backendType !== "ds4") {
@@ -1266,6 +1270,12 @@ export class LlmProbe {
     // per-pool KV-cache ratios and spec-decode draft/accepted counters per position.
     if (this.backendType === "ninfer") {
       await this._applyNinferMetrics(dtSec);
+      return this._getSnapshot();
+    }
+
+    // local patch: Hibana, Prometheus-only (/metrics, unlabelled hibana_* counters).
+    if (this.backendType === "hibana") {
+      await this._applyHibanaMetrics(dtSec);
       return this._getSnapshot();
     }
 
@@ -2560,6 +2570,52 @@ export class LlmProbe {
     if (data.streams == null && Number.isFinite(conns) && conns > 0 && decode === 0) {
       this.prefillActive = true;
     }
+  }
+
+  /**
+   * local patch: Hibana (sharar-project/hibana) /metrics. Counters update per decode step, so the
+   * live tok/s is a plain counter diff: hibana_decode_tokens (output), hibana_prefill_tokens
+   * (computed prompt tokens), hibana_running / hibana_queued, hibana_ttft_p95 (seconds, a window).
+   * @param {number} dtSec seconds since the previous poll
+   */
+  async _applyHibanaMetrics(dtSec) {
+    let txt;
+    try {
+      const res = await this._fetch(`${this.baseUrl}/metrics`);
+      if (!res.ok) { this._markUnmeasured(`metrics endpoint answered ${res.status}`); return; }
+      txt = await res.text();
+    } catch {
+      this._markUnmeasured("metrics request failed");
+      return;
+    }
+    if (typeof txt !== "string" || !txt.includes("hibana_")) return;
+    const rate = (cur, prev) =>
+      dtSec > 0 && prev != null && Number.isFinite(cur) && cur >= prev ? Math.round(((cur - prev) / dtSec) * 100) / 100 : 0;
+
+    const gen = this._getPromMetric(txt, "hibana_decode_tokens");
+    if (Number.isFinite(gen) && gen >= 0) {
+      this.totalOutputTokens = gen;
+      this.lastTokenCounts.output = gen;
+      this.generationTps = rate(gen, this._hibanaPrevGen);
+      this._hibanaPrevGen = gen;
+    }
+    const pre = this._getPromMetric(txt, "hibana_prefill_tokens");
+    if (Number.isFinite(pre) && pre >= 0) {
+      this.totalPromptTokens = pre;
+      this.lastTokenCounts.input = pre;
+      this.prefillTps = rate(pre, this._hibanaPrevPrefill);
+      this.uncachedPrefillTps = this.prefillTps;
+      this._hibanaPrevPrefill = pre;
+    }
+    const running = this._getPromMetric(txt, "hibana_running");
+    const queued = this._getPromMetric(txt, "hibana_queued");
+    const prefilling = this._getPromMetric(txt, "hibana_prefilling");
+    if (Number.isFinite(running)) this.requestsRunning = running;
+    if (Number.isFinite(queued)) this.requestsWaiting = queued;
+    this.prefillActive = (Number.isFinite(prefilling) && prefilling > 0) || this.prefillTps > 0;
+    if (Number.isFinite(running)) this.slotsActive = Math.round(running);
+    const ttft = this._getPromMetric(txt, "hibana_ttft_p95");
+    this.ttftP95Seconds = Number.isFinite(ttft) ? Math.round(ttft * 1000) / 1000 : null;
   }
 
   /**
